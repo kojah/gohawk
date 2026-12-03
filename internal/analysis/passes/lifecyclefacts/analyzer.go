@@ -34,6 +34,9 @@ var Analyzer = &analysis.Analyzer{
 const traceAnalyzer = "lifecyclefacts"
 
 func run(pass *analysis.Pass) (any, error) {
+	if len(pass.Files) == 0 {
+		return Summaries{}, nil
+	}
 	functions, err := ssaflow.SourceSSAFunctions(pass)
 	if err != nil {
 		return nil, err
