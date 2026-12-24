@@ -6,11 +6,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/doc"
 	"go/printer"
 	"go/token"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -154,7 +156,14 @@ func checkHelperReferences(root string) error {
 	if err := generateHelperReferences(root, updates); err != nil {
 		return err
 	}
+	// generateHelperReferences has read the tracked routing guide, so the
+	// generated per-package pages can now be classified.
+	index := filepath.Join(root, helperIndexPage)
+	skip, generated := generatedPagesAbsent(updates, index)
 	for _, path := range slices.Sorted(maps.Keys(updates)) {
+		if skip && path != index {
+			continue
+		}
 		current, err := os.ReadFile(path) // #nosec G304 -- paths produced by the repository reference generator
 		if err != nil {
 			return err
@@ -163,5 +172,30 @@ func checkHelperReferences(root string) error {
 			return fmt.Errorf("%s is stale; run `go generate ./...`", path)
 		}
 	}
+	if skip {
+		fmt.Fprintf(os.Stderr,
+			"gendocs: helpers-check: skipped %d generated pages (absent: not generated in this checkout; run go generate ./...)\n", generated)
+	}
 	return nil
+}
+
+// generatedPagesAbsent reports whether every generated per-package page is
+// absent, as in a clean checkout where `go generate ./...` has not run, and
+// how many generated pages there are. Each page is one the generator produces
+// for a helper package, and each is decided by stat on its own path. All are
+// checked before any is classified, and only fs.ErrNotExist counts as absent.
+// Any other stat result leaves the comparison unchanged, so it fails as before.
+// The routing guide at index is never part of this decision.
+func generatedPagesAbsent(updates map[string][]byte, index string) (bool, int) {
+	absent, generated := 0, 0
+	for path := range updates {
+		if path == index {
+			continue
+		}
+		generated++
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			absent++
+		}
+	}
+	return generated > 0 && absent == generated, generated
 }

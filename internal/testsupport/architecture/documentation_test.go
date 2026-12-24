@@ -1,6 +1,7 @@
 package architecture
 
 import (
+	"errors"
 	"go/types"
 	"maps"
 	"os"
@@ -40,12 +41,11 @@ func TestDocumentationReferencesResolve(t *testing.T) {
 	inventory := newRepositorySourceInventory(t)
 	symbols := loadDocumentedSymbols(t, inventory.root)
 	tests := architectureTestNames(t, inventory.root)
-	targets := makefileTargets(t, inventory.root)
-
-	for _, page := range documentationPages(t, inventory.root) {
+	targets, generated := makefileTargets(t, inventory.root), generatedPagesChecked(t, inventory.root)
+	for _, page := range documentationPages(t, inventory.root, generated) {
 		checkPageReferences(t, page, symbols, tests, targets)
 	}
-	checkInventoryCoverage(t, inventory.root, symbols, tests)
+	checkInventoryCoverage(t, inventory.root, symbols, tests, generated)
 }
 
 // documentedPackagePatterns are the packages whose identifiers the
@@ -235,7 +235,7 @@ type documentationPage struct {
 	helperIndex bool
 }
 
-func documentationPages(t *testing.T, root string) []documentationPage {
+func documentationPages(t *testing.T, root string, generated bool) []documentationPage {
 	t.Helper()
 	paths := []string{
 		filepath.Join(root, "AGENTS.md"),
@@ -259,7 +259,7 @@ func documentationPages(t *testing.T, root string) []documentationPage {
 		}
 	}
 	paths = append(paths, filepath.Join(root, filepath.FromSlash(helperIndexPage)))
-	for _, pkg := range inventoryPackages {
+	for _, pkg := range generatedPackages(generated) {
 		paths = append(paths, filepath.Join(root, ".agents/skills/gohawk-codebase/references", pkg+".md"))
 	}
 	pages := make([]documentationPage, 0, len(paths))
@@ -353,9 +353,9 @@ func checkQualifiedReference(t *testing.T, page documentationPage, line int, tok
 
 // checkInventoryCoverage enforces the completeness each inventory page
 // promises, so additions to the code cannot go undocumented.
-func checkInventoryCoverage(t *testing.T, root string, symbols *documentedSymbols, tests map[string]bool) {
+func checkInventoryCoverage(t *testing.T, root string, symbols *documentedSymbols, tests map[string]bool, generated bool) {
 	t.Helper()
-	for _, pkg := range inventoryPackages {
+	for _, pkg := range generatedPackages(generated) {
 		page := ".agents/skills/gohawk-codebase/references/" + pkg + ".md"
 		helperIndex := readFile(t, filepath.Join(root, filepath.FromSlash(page)))
 		for name := range symbols.names[pkg] {
@@ -425,7 +425,125 @@ func TestSharedHelperReferencesStayCurrent(t *testing.T) {
 	inventory := newRepositorySourceInventory(t)
 	command := exec.CommandContext(t.Context(), "go", "run", "./tools/gendocs", "-helpers-check")
 	command.Dir = inventory.root
-	if output, err := command.CombinedOutput(); err != nil {
+	if output, err := runHelpersCheck(t, inventory.root, command); err != nil {
 		t.Fatalf("shared helper references: %v\n%s", err, output)
 	}
+}
+
+// generatedReferencesDirectory holds the per-package references that
+// `go generate ./...` writes. They are gitignored, so a clean checkout has
+// none of them, while the routing guide beside them is tracked.
+const generatedReferencesDirectory = ".agents/skills/gohawk-codebase/references"
+
+// helpersCheckSkipMarker is the only line `gendocs -helpers-check` prints when
+// every generated per-package reference is absent.
+const helpersCheckSkipMarker = "gendocs: helpers-check: skipped 14 generated pages (absent: not generated in this checkout; run go generate ./...)"
+
+// generatedReferencesMode classifies the generated per-package references.
+type generatedReferencesMode int
+
+const (
+	// generatedReferencesPresent: every page exists, and every check runs as before.
+	generatedReferencesPresent generatedReferencesMode = iota
+	// generatedReferencesAbsent: no page exists, as in a clean checkout.
+	generatedReferencesAbsent
+	// generatedReferencesPartial: some pages exist and some do not.
+	generatedReferencesPartial
+)
+
+// generatedReferencesState reads the tracked routing guide first and only then
+// classifies the generated pages, one per inventory package, by stat on each
+// page's path. It stats every page before it classifies any. Only a not-exist
+// error (os.ErrNotExist is fs.ErrNotExist) counts as absent. Any other stat
+// result leaves the page present, so reading it fails exactly as before. It
+// returns the missing pages in inventory order.
+func generatedReferencesState(root string) (generatedReferencesMode, []string, error) {
+	if _, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(helperIndexPage))); err != nil {
+		return generatedReferencesPresent, nil, err
+	}
+	var missing []string
+	for _, pkg := range inventoryPackages {
+		page := generatedReferencesDirectory + "/" + pkg + ".md"
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(page))); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, page)
+		}
+	}
+	switch len(missing) {
+	case 0:
+		return generatedReferencesPresent, nil, nil
+	case len(inventoryPackages):
+		return generatedReferencesAbsent, missing, nil
+	}
+	return generatedReferencesPartial, missing, nil
+}
+
+// generatedPagesChecked reports whether the generated per-package references
+// take part in the documentation checks. A missing routing guide fails the
+// test, and so does a partial generation. When every page is absent it records
+// a skipped subtest and reports false.
+func generatedPagesChecked(t *testing.T, root string) bool {
+	t.Helper()
+	mode, missing, err := generatedReferencesState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case generatedReferencesPartial:
+		failPartialGeneratedReferences(t, missing)
+	case generatedReferencesAbsent:
+		skipGeneratedReferences(t)
+		return false
+	}
+	return true
+}
+
+// generatedPackages returns the inventory packages whose generated references
+// are checked: all of them when the pages are present, none when they are absent.
+func generatedPackages(generated bool) []string {
+	if generated {
+		return inventoryPackages
+	}
+	return nil
+}
+
+func failPartialGeneratedReferences(t *testing.T, missing []string) {
+	t.Helper()
+	t.Fatalf("%d of %d generated pages under %s are missing: %s",
+		len(missing), len(inventoryPackages), generatedReferencesDirectory, strings.Join(missing, ", "))
+}
+
+func skipGeneratedReferences(t *testing.T) {
+	t.Helper()
+	t.Run("generated-pages", func(t *testing.T) {
+		t.Skipf("%d generated pages under %s are absent (not generated in this checkout); run go generate ./... to check them",
+			len(inventoryPackages), generatedReferencesDirectory)
+	})
+}
+
+// runHelpersCheck decides the generated-page mode before it runs the command.
+// It logs the command's combined output one line at a time and returns that
+// output with the error the test reports. If the routing guide cannot be read,
+// the command runs as before, so gendocs reports the failure unchanged. When
+// every page is absent, the command must exit 0 and print only its skip marker.
+func runHelpersCheck(t *testing.T, root string, command *exec.Cmd) ([]byte, error) {
+	t.Helper()
+	mode, missing, err := generatedReferencesState(root)
+	if err != nil {
+		mode = generatedReferencesPresent
+	}
+	if mode == generatedReferencesPartial {
+		failPartialGeneratedReferences(t, missing)
+	}
+	output, err := command.CombinedOutput()
+	for line := range strings.Lines(string(output)) {
+		t.Logf("verahawk-c2-helpers-check: %s", strings.TrimSuffix(line, "\n"))
+	}
+	if mode == generatedReferencesPresent || err != nil {
+		return output, err
+	}
+	if string(output) != helpersCheckSkipMarker+"\n" {
+		return output, errors.New("generated pages are absent, but -helpers-check printed something other than its skip marker")
+	}
+	skipGeneratedReferences(t)
+	return output, nil
 }
