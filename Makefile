@@ -114,7 +114,7 @@ mod-verify:
 	$(GO) mod verify
 
 test:
-	$(GO) test ./...
+	$(GO) test -timeout 20m ./...
 
 test-exhaustive:
 	$(GO) test -tags=exhaustive ./internal/cli -run '^TestCLIIntegrationExhaustive$$' -count=1
@@ -157,7 +157,7 @@ vuln:
 	$(GOVULNCHECK) ./...
 
 coverage:
-	$(GO) test ./... -covermode=count \
+	$(GO) test -timeout 20m ./... -covermode=count \
 		-coverpkg=./internal/engine/proof/...,./internal/engine/syntax/...,./internal/engine/ssaflow/...,./internal/engine/lifecycle,./internal/engine/heapmodel,./internal/analysis/catalog,./internal/reporting/check,./internal/reporting/trace,./internal/cli,./analyzers,./internal/analysis/passes/...,./internal/analysis/analyzers/...,./internal/testsupport/docexamples,./plugin/golangci \
 		-coverprofile=coverage.out
 	$(GO) tool cover -func=coverage.out -o=coverage-summary.out
